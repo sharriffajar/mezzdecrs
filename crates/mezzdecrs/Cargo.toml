@@ -1,0 +1,14 @@
+[package]
+name = "mezzdecrs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Pure-Rust Mezzanine Video Decoders (ProRes / DNxHD / FFV1)"
+
+[dependencies]
+mezzdecrs-core.workspace = true
