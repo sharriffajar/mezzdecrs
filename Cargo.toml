@@ -5,6 +5,7 @@ members = [
     "crates/mezzdecrs-core",
     "crates/mezzdecrs-capi",
     "crates/mezzdecrs-diff-test",
+    "crates/mezzdecrs-web",
 ]
 
 [workspace.package]

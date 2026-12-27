@@ -1,0 +1,171 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>mezzdecrs Frame Inspector</title>
+  <style>
+    :root {
+      --bg: #070709;
+      --surface: #0f1015;
+      --border: #22252f;
+      --text: #e8ecf4;
+      --muted: #8b93a7;
+      --accent: #38bdf8;
+      --ok: #34d399;
+      --warn: #f59e0b;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background: var(--bg);
+      color: var(--text);
+      font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      padding: 32px 20px;
+    }
+    .wrap { width: 100%; max-width: 960px; }
+    h1 { margin: 0 0 6px; font-size: 1.5rem; letter-spacing: -0.02em; }
+    p.sub { margin: 0 0 24px; color: var(--muted); font-size: 0.92rem; }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 20px;
+      margin-bottom: 16px;
+    }
+    .drop {
+      border: 1px dashed #334155;
+      border-radius: 10px;
+      padding: 24px;
+      text-align: center;
+      cursor: pointer;
+      color: var(--muted);
+    }
+    .drop:hover { border-color: var(--accent); color: var(--text); }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+      gap: 12px;
+      margin-top: 16px;
+    }
+    .stat {
+      background: #0a0b0f;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px;
+    }
+    .stat .k { font-size: 0.72rem; text-transform: uppercase; color: var(--muted); }
+    .stat .v { font-size: 1.05rem; font-weight: 600; margin-top: 4px; font-family: ui-monospace, monospace; }
+    canvas {
+      display: block;
+      width: 100%;
+      max-height: 440px;
+      object-fit: contain;
+      background: #050507;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      margin-top: 16px;
+    }
+    code { color: var(--accent); }
+    .status { font-family: ui-monospace, monospace; font-size: 0.85rem; color: var(--ok); margin-top: 8px; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h1>mezzdecrs Mezzanine Frame Inspector</h1>
+    <p class="sub">Zero-dependency pure-Rust WASM decoder for Apple ProRes 422 (<code>icpf</code>), Avid DNxHD/DNxHR (<code>0x00000280</code>), and FFV1 v3 CRC validation.</p>
+
+    <div class="card">
+      <div class="drop" id="drop">
+        Drop a raw ProRes / DNxHD / FFV1 frame packet here, or click to select a file
+        <input id="file" type="file" hidden />
+      </div>
+      <div class="status" id="status">Loading mezzdecrs_web.wasm...</div>
+      <div class="grid">
+        <div class="stat"><div class="k">Codec</div><div class="v" id="m-codec">-</div></div>
+        <div class="stat"><div class="k">Dimensions</div><div class="v" id="m-dims">-</div></div>
+        <div class="stat"><div class="k">Slices</div><div class="v" id="m-slices">-</div></div>
+        <div class="stat"><div class="k">Packet Bytes</div><div class="v" id="m-bytes">-</div></div>
+        <div class="stat"><div class="k">CRC-32/IEEE</div><div class="v" id="m-crc">-</div></div>
+        <div class="stat"><div class="k">Decode Time</div><div class="v" id="m-time">-</div></div>
+      </div>
+      <canvas id="canvas" width="320" height="180"></canvas>
+    </div>
+  </div>
+
+  <script>
+    const codecNames = { 0: "Unknown", 1: "ProRes 422", 2: "DNxHD/DNxHR", 3: "FFV1 v3" };
+    let wasm = null;
+
+    async function init() {
+      const res = await fetch("mezzdecrs_web.wasm");
+      const { instance } = await WebAssembly.instantiate(await res.arrayBuffer(), {});
+      wasm = instance.exports;
+      document.getElementById("status").textContent = "Ready (zero external dependencies).";
+    }
+
+    function inspectBytes(bytes) {
+      if (!wasm) return;
+      const ptr = wasm.wasm_alloc(bytes.length);
+      new Uint8Array(wasm.memory.buffer, ptr, bytes.length).set(bytes);
+      const t0 = performance.now();
+      const detected = wasm.wasm_probe_codec(ptr, bytes.length);
+      const ok = wasm.wasm_decode_packet(ptr, bytes.length);
+      const dt = performance.now() - t0;
+      const ffv1Ok = wasm.wasm_verify_ffv1_crc(ptr, bytes.length);
+      wasm.wasm_free(ptr, bytes.length);
+
+      document.getElementById("m-bytes").textContent = String(bytes.length);
+      document.getElementById("m-time").textContent = dt.toFixed(2) + " ms";
+      document.getElementById("m-codec").textContent = codecNames[detected] || (ffv1Ok ? "FFV1 Config" : "Unknown");
+
+      if (ok) {
+        const w = wasm.wasm_last_width();
+        const h = wasm.wasm_last_height();
+        const slices = wasm.wasm_last_slices();
+        const crc = wasm.wasm_last_crc() >>> 0;
+        const rptr = wasm.wasm_last_rgba_ptr();
+        const rlen = wasm.wasm_last_rgba_len();
+        const rgba = new Uint8ClampedArray(wasm.memory.buffer, rptr, rlen);
+
+        const canvas = document.getElementById("canvas");
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext("2d");
+        ctx.putImageData(new ImageData(rgba.slice(), w, h), 0, 0);
+
+        document.getElementById("m-dims").textContent = w + "x" + h;
+        document.getElementById("m-slices").textContent = String(slices);
+        document.getElementById("m-crc").textContent = "0x" + crc.toString(16).toUpperCase().padStart(8, "0");
+        document.getElementById("status").textContent = "Decoded frame successfully.";
+      } else if (ffv1Ok) {
+        document.getElementById("status").textContent = "Valid FFV1 v3 configuration record CRC-32.";
+      } else {
+        document.getElementById("status").textContent = "Unrecognized or truncated mezzanine packet.";
+      }
+    }
+
+    const drop = document.getElementById("drop");
+    const file = document.getElementById("file");
+    drop.addEventListener("click", () => file.click());
+    drop.addEventListener("dragover", (e) => e.preventDefault());
+    drop.addEventListener("drop", async (e) => {
+      e.preventDefault();
+      if (e.dataTransfer.files.length) {
+        inspectBytes(new Uint8Array(await e.dataTransfer.files[0].arrayBuffer()));
+      }
+    });
+    file.addEventListener("change", async () => {
+      if (file.files.length) {
+        inspectBytes(new Uint8Array(await file.files[0].arrayBuffer()));
+      }
+    });
+
+    init();
+  </script>
+</body>
+</html>

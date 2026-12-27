@@ -1,1 +1,8 @@
 # Internal target: libavcodec/proresdec2.c, dnxhddec.c, ffv1dec.c
+mezzdecrs_decode_dnxhd
+mezzdecrs_decode_ffv1
+mezzdecrs_decode_prores
+mezzdecrs_ffv1_verify_config_crc
+mezzdecrs_free_frame
+mezzdecrs_probe_codec
+mezzdecrs_version

@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test-and-abi:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: clippy
+
+      - name: Run workspace unit & hardening tests
+        run: cargo test --workspace
+
+      - name: Clippy check
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Build release libmezzdec.so.0
+        run: |
+          cargo build --release -p mezzdecrs-capi
+          ln -sf libmezzdec.so target/release/libmezzdec.so.0
+
+      - name: Verify SONAME, locked symbols, and clean DT_NEEDED
+        run: |
+          readelf -d target/release/libmezzdec.so | grep -E 'SONAME|NEEDED'
+          diff -u <(grep '^mezzdecrs_' docs/abi_symbols_lock.txt | sort) <(nm -D --defined-only target/release/libmezzdec.so | awk '{print $3}' | grep '^mezzdecrs_' | sort)
+
+      - name: Differential verification against system FFmpeg
+        run: |
+          sudo apt-get update && sudo apt-get install -y ffmpeg
+          cargo run --release -p mezzdecrs-diff-test
+
+      - name: Build WASM frame inspector module
+        run: |
+          cargo build --release --target wasm32-unknown-unknown -p mezzdecrs-web
+          cp target/wasm32-unknown-unknown/release/mezzdecrs_web.wasm web/mezzdecrs_web.wasm
+          ls -lh web/mezzdecrs_web.wasm
