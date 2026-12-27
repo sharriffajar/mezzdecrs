@@ -209,7 +209,7 @@ pub fn parse_dnxhd_header(data: &[u8]) -> Result<DnxhdHeader, Error> {
 
     let height = u16::from_be_bytes([data[0x18], data[0x19]]);
     let width = u16::from_be_bytes([data[0x1A], data[0x1B]]);
-    if width == 0 || height == 0 {
+    if width == 0 || height == 0 || width > 16_384 || height > 16_384 {
         return Err(Error::InvalidDimensions);
     }
 

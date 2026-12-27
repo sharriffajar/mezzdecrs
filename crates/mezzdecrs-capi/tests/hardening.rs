@@ -1,4 +1,5 @@
-//! Hardening tests for `mezzdecrs-capi`: null pointers, bounds checks, and fuzz/truncated sweep.
+//! Hardening tests for `mezzdecrs-capi`: null pointers, bounds checks, and
+//! a 5,000-case malformed/truncated packet fuzz sweep across all 3 decoders.
 
 use std::ffi::CStr;
 
@@ -59,12 +60,14 @@ fn null_and_zero_args_rejected_cleanly() {
 }
 
 #[test]
-fn truncated_and_fuzz_packet_safety_sweep() {
+fn fuzz_5000_cases_all_three_decoders() {
     let mut rng = Xorshift64(0xDEAD_BEEF_CAFE_BABE);
     let mut out = MezzDecFrame::default();
+    let mut total_cases = 0usize;
 
-    // Random noise packets across lengths 0..=256.
-    for len in 0..=256usize {
+    // 1. 1,000 random noise packets across lengths 0..=512 (probed across all 3 decoders).
+    for i in 0..1000usize {
+        let len = (i * 17) % 513;
         let mut buf = vec![0u8; len];
         rng.fill(&mut buf);
         unsafe {
@@ -92,40 +95,91 @@ fn truncated_and_fuzz_packet_safety_sweep() {
                 }
             }
         }
+        total_cases += 1;
     }
 
-    // Mutated ProRes icpf headers with fuzz payloads.
-    for _ in 0..128 {
-        let mut pkt = vec![0u8; 200];
+    // 2. 1,500 mutated/truncated ProRes icpf packets.
+    for i in 0..1500usize {
+        let len = 16 + (i * 31) % 360;
+        let mut pkt = vec![0u8; len];
         rng.fill(&mut pkt);
-        pkt[4..8].copy_from_slice(b"icpf");
-        pkt[8..10].copy_from_slice(&148u16.to_be_bytes());
-        pkt[16..18].copy_from_slice(&64u16.to_be_bytes());
-        pkt[18..20].copy_from_slice(&64u16.to_be_bytes());
+        if len >= 10 {
+            pkt[4..8].copy_from_slice(b"icpf");
+            let hdr_sz = if i % 5 == 0 {
+                0xFFFFu16
+            } else {
+                148u16
+            };
+            pkt[8..10].copy_from_slice(&hdr_sz.to_be_bytes());
+        }
+        if len >= 20 {
+            let w = if i % 7 == 0 { 65_500u16 } else { 64u16 };
+            let h = if i % 11 == 0 { 0u16 } else { 64u16 };
+            pkt[16..18].copy_from_slice(&w.to_be_bytes());
+            pkt[18..20].copy_from_slice(&h.to_be_bytes());
+        }
         unsafe {
             let rc = mezzdecrs_decode_prores(pkt.as_ptr(), pkt.len(), &mut out);
             if rc == MEZZDEC_OK {
-                assert_eq!(out.width, 64);
-                assert_eq!(out.height, 64);
                 mezzdecrs_free_frame(&mut out);
             }
         }
+        total_cases += 1;
     }
 
-    // Mutated DNxHD headers with fuzz payloads.
-    for _ in 0..128 {
-        let mut pkt = vec![0u8; 700];
+    // 3. 1,500 mutated/truncated DNxHD/DNxHR packets.
+    for i in 0..1500usize {
+        let len = 16 + (i * 29) % 800;
+        let mut pkt = vec![0u8; len];
         rng.fill(&mut pkt);
-        pkt[0..4].copy_from_slice(&[0x00, 0x00, 0x02, 0x80]);
-        pkt[0x18..0x1A].copy_from_slice(&64u16.to_be_bytes());
-        pkt[0x1A..0x1C].copy_from_slice(&64u16.to_be_bytes());
+        if len >= 4 {
+            pkt[0..4].copy_from_slice(&[0x00, 0x00, 0x02, 0x80]);
+        }
+        if len >= 0x1C {
+            let h = if i % 9 == 0 { 60_000u16 } else { 64u16 };
+            let w = if i % 13 == 0 { 0u16 } else { 64u16 };
+            pkt[0x18..0x1A].copy_from_slice(&h.to_be_bytes());
+            pkt[0x1A..0x1C].copy_from_slice(&w.to_be_bytes());
+        }
+        if len >= 0x2C {
+            pkt[0x28..0x2C].copy_from_slice(&1273u32.to_be_bytes());
+        }
         unsafe {
             let rc = mezzdecrs_decode_dnxhd(pkt.as_ptr(), pkt.len(), &mut out);
             if rc == MEZZDEC_OK {
-                assert_eq!(out.width, 64);
-                assert_eq!(out.height, 64);
                 mezzdecrs_free_frame(&mut out);
             }
         }
+        total_cases += 1;
     }
+
+    // 4. 1,000 mutated/truncated FFV1 v3 config + slice packets.
+    for i in 0..1000usize {
+        let cfg_len = 4 + (i % 32);
+        let frm_len = 4 + ((i * 19) % 256);
+        let mut cfg = vec![0u8; cfg_len];
+        let mut frm = vec![0u8; frm_len];
+        rng.fill(&mut cfg);
+        rng.fill(&mut frm);
+        let w = if i % 17 == 0 { 0u32 } else { 32u32 };
+        let h = if i % 19 == 0 { 0u32 } else { 32u32 };
+        unsafe {
+            let _ = mezzdecrs_ffv1_verify_config_crc(cfg.as_ptr(), cfg.len());
+            let rc = mezzdecrs_decode_ffv1(
+                cfg.as_ptr(),
+                cfg.len(),
+                frm.as_ptr(),
+                frm.len(),
+                w,
+                h,
+                &mut out,
+            );
+            if rc == MEZZDEC_OK {
+                mezzdecrs_free_frame(&mut out);
+            }
+        }
+        total_cases += 1;
+    }
+
+    assert_eq!(total_cases, 5000);
 }

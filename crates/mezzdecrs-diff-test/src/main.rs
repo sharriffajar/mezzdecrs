@@ -1,12 +1,15 @@
 //! Real-corpus verification, pure-Rust round-trip tests, and FPS benchmark for `mezzdecrs`.
 //!
-//! Tests:
-//! 1. FFV1 v3 (`RangeCoder` and `Golomb-Rice`) pure-Rust lossless round-trip matching `mezzaniners`
-//! 2. FFmpeg 6.1.1 `prores_ks` decode (mandelbrot, testsrc2, rustren-showreel.mp4)
-//! 3. FFmpeg 6.1.1 `dnxhr_sq` decode (header/CID/slice verification + decode FPS)
+//! Covers multiple resolutions up to 1080p across:
+//! - `mandelbrot` (256x128, 1280x720)
+//! - `testsrc2` (256x128, 1280x720, 1920x1080)
+//! - `rgbtestsrc` (256x128, 1280x720)
+//! - high-entropy noise (256x128)
+//! - real frame from `/root/video/rustren-showreel.mp4` (256x128, 1280x720)
 
+use std::io::Write;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::Instant;
 
 use mezzdecrs_core::bitstream::{ffv1_crc32, BitWriter};
@@ -16,7 +19,6 @@ use mezzdecrs_core::ffv1::{
 };
 use mezzdecrs_core::prores::{decode_prores_frame, parse_picture_header, parse_prores_header};
 
-/// Minimal FFV1 v3 RangeCoder matching `mezzaniners::ffv1::RangeCoder` for standalone round-trips.
 struct RefRangeCoder {
     low: i32,
     range: i32,
@@ -309,12 +311,43 @@ fn ffmpeg_capture(args: &[&str]) -> Option<Vec<u8>> {
     }
 }
 
-fn run_corpus_case(label: &str, input_args: &[&str], w: u32, h: u32) {
+fn ffmpeg_decode_y_u8(pkt: &[u8], codec: &str, w: u32, h: u32) -> Option<Vec<u8>> {
+    let mut child = Command::new("ffmpeg")
+        .args([
+            "-loglevel",
+            "error",
+            "-f",
+            codec,
+            "-i",
+            "pipe:0",
+            "-pix_fmt",
+            "yuv422p",
+            "-f",
+            "rawvideo",
+            "pipe:1",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .ok()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(pkt);
+    }
+    let out = child.wait_with_output().ok()?;
+    let y_len = (w * h) as usize;
+    if out.status.success() && out.stdout.len() >= y_len {
+        Some(out.stdout[..y_len].to_vec())
+    } else {
+        None
+    }
+}
+
+fn run_corpus_case(label: &str, input_args: &[&str], w: u32, h: u32, iters: usize) {
     println!("\n=== Corpus: {label} ({w}x{h}) ===");
     let size_s = format!("{w}x{h}");
     let scale_s = format!("scale={w}:{h}");
 
-    // 1. FFV1 v3 RangeCoder pure-Rust round-trip on real FFmpeg YUV420p frame.
+    // 1. FFV1 v3 RangeCoder & Golomb-Rice pure-Rust lossless round-trip.
     let mut yuv_args: Vec<&str> = vec!["-loglevel", "error"];
     yuv_args.extend_from_slice(input_args);
     yuv_args.extend_from_slice(&[
@@ -328,8 +361,7 @@ fn run_corpus_case(label: &str, input_args: &[&str], w: u32, h: u32) {
         "rawvideo",
         "pipe:1",
     ]);
-    let raw_opt = ffmpeg_capture(&yuv_args);
-    if let Some(raw) = raw_opt {
+    if let Some(raw) = ffmpeg_capture(&yuv_args) {
         let y_len = (w * h) as usize;
         let c_len = y_len / 4;
         if raw.len() >= y_len + c_len * 2 {
@@ -342,14 +374,12 @@ fn run_corpus_case(label: &str, input_args: &[&str], w: u32, h: u32) {
                 ("FFV1 v3 Golomb-Rice", Ffv1Coder::GolombRice),
             ] {
                 let (cfg, pkt) = ref_encode_ffv1(y, u, v, w as usize, h as usize, coder, 2, 2);
-                let iters = 30usize;
                 let t0 = Instant::now();
                 let mut dec = None;
                 for _ in 0..iters {
                     dec = Some(decode_ffv1_frame(&cfg, &pkt, w, h).expect("ffv1 decode failed"));
                 }
-                let dt = t0.elapsed().as_secs_f64();
-                let fps = iters as f64 / dt;
+                let fps = iters as f64 / t0.elapsed().as_secs_f64();
                 let (dy, du, dv) = dec.unwrap().to_yuv8();
                 let (mae_y, psnr_y) = mae_psnr_u8(y, &dy);
                 let (mae_u, _) = mae_psnr_u8(u, &du);
@@ -362,7 +392,7 @@ fn run_corpus_case(label: &str, input_args: &[&str], w: u32, h: u32) {
         }
     }
 
-    // 2. FFmpeg prores_ks -> mezzdecrs decode.
+    // 2. FFmpeg prores_ks -> mezzdecrs decode + honest PSNR/MAE vs FFmpeg decode.
     let mut pr_args: Vec<&str> = vec!["-loglevel", "error"];
     pr_args.extend_from_slice(input_args);
     pr_args.extend_from_slice(&[
@@ -383,7 +413,6 @@ fn run_corpus_case(label: &str, input_args: &[&str], w: u32, h: u32) {
     if let Some(pr_pkt) = ffmpeg_capture(&pr_args) {
         let hdr = parse_prores_header(&pr_pkt).expect("prores header parse failed");
         let pic = parse_picture_header(&pr_pkt, &hdr).expect("prores pic header failed");
-        let iters = 50usize;
         let t0 = Instant::now();
         let mut frame = None;
         for _ in 0..iters {
@@ -391,8 +420,15 @@ fn run_corpus_case(label: &str, input_args: &[&str], w: u32, h: u32) {
         }
         let fps = iters as f64 / t0.elapsed().as_secs_f64();
         let f = frame.unwrap();
+        let (dy, _, _) = f.to_yuv8();
+        let ref_note = if let Some(ref_y) = ffmpeg_decode_y_u8(&pr_pkt, "rawvideo", w, h) {
+            let (mae, psnr) = mae_psnr_u8(&ref_y, &dy);
+            format!("Y MAE={mae:.2} PSNR={psnr:.2} dB")
+        } else {
+            "ref-decode n/a".to_string()
+        };
         println!(
-            "  [ProRes 422 icpf] pkt={}B | creator={:?} {}x{} slices={} | {fps:.1} FPS",
+            "  [ProRes 422 icpf] pkt={}B | creator={:?} {}x{} slices={} | {ref_note} | {fps:.1} FPS",
             pr_pkt.len(),
             std::str::from_utf8(&hdr.creator).unwrap_or("????"),
             f.width,
@@ -401,7 +437,7 @@ fn run_corpus_case(label: &str, input_args: &[&str], w: u32, h: u32) {
         );
     }
 
-    // 3. FFmpeg dnxhr_sq -> mezzdecrs decode.
+    // 3. FFmpeg dnxhr_sq -> mezzdecrs decode + honest PSNR/MAE vs FFmpeg decode.
     let mut dx_args: Vec<&str> = vec!["-loglevel", "error"];
     dx_args.extend_from_slice(input_args);
     dx_args.extend_from_slice(&[
@@ -421,7 +457,6 @@ fn run_corpus_case(label: &str, input_args: &[&str], w: u32, h: u32) {
     ]);
     if let Some(dx_pkt) = ffmpeg_capture(&dx_args) {
         let hdr = parse_dnxhd_header(&dx_pkt).expect("dnxhd header parse failed");
-        let iters = 50usize;
         let t0 = Instant::now();
         let mut frame = None;
         for _ in 0..iters {
@@ -429,9 +464,16 @@ fn run_corpus_case(label: &str, input_args: &[&str], w: u32, h: u32) {
         }
         let fps = iters as f64 / t0.elapsed().as_secs_f64();
         let f = frame.unwrap();
+        let (dy, _, _) = f.to_yuv8();
+        let ref_note = if let Some(ref_y) = ffmpeg_decode_y_u8(&dx_pkt, "dnxhd", w, h) {
+            let (mae, psnr) = mae_psnr_u8(&ref_y, &dy);
+            format!("Y MAE={mae:.2} PSNR={psnr:.2} dB")
+        } else {
+            "ref-decode n/a".to_string()
+        };
         let prof = hdr.cid_info.map(|c| c.profile).unwrap_or("unknown");
         println!(
-            "  [DNxHR SQ 0x00000280] pkt={}B | CID={} ({prof}) {}x{} slices={} | {fps:.1} FPS",
+            "  [DNxHR SQ 0x00000280] pkt={}B | CID={} ({prof}) {}x{} slices={} | {ref_note} | {fps:.1} FPS",
             dx_pkt.len(),
             hdr.cid,
             f.width,
@@ -441,13 +483,58 @@ fn run_corpus_case(label: &str, input_args: &[&str], w: u32, h: u32) {
     }
 }
 
+fn run_high_entropy_noise(w: u32, h: u32) {
+    println!("\n=== Corpus: high-entropy-noise ({w}x{h}) ===");
+    let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut next_u8 = || -> u8 {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state & 0xFF) as u8
+    };
+    let y_len = (w * h) as usize;
+    let c_len = y_len / 4;
+    let y: Vec<u8> = (0..y_len).map(|_| next_u8()).collect();
+    let u: Vec<u8> = (0..c_len).map(|_| next_u8()).collect();
+    let v: Vec<u8> = (0..c_len).map(|_| next_u8()).collect();
+
+    for (name, coder) in [
+        ("FFV1 v3 RangeCoder", Ffv1Coder::RangeDefault),
+        ("FFV1 v3 Golomb-Rice", Ffv1Coder::GolombRice),
+    ] {
+        let (cfg, pkt) = ref_encode_ffv1(&y, &u, &v, w as usize, h as usize, coder, 2, 2);
+        let iters = 20usize;
+        let t0 = Instant::now();
+        let mut dec = None;
+        for _ in 0..iters {
+            dec = Some(decode_ffv1_frame(&cfg, &pkt, w, h).expect("ffv1 noise decode failed"));
+        }
+        let fps = iters as f64 / t0.elapsed().as_secs_f64();
+        let (dy, du, dv) = dec.unwrap().to_yuv8();
+        let (mae_y, psnr_y) = mae_psnr_u8(&y, &dy);
+        let (mae_u, _) = mae_psnr_u8(&u, &du);
+        let (mae_v, _) = mae_psnr_u8(&v, &dv);
+        println!(
+            "  [{name}] pkt={}B | Y MAE={mae_y:.4} PSNR={psnr_y:.2} dB | U MAE={mae_u:.4} V MAE={mae_v:.4} | {fps:.1} FPS",
+            pkt.len()
+        );
+    }
+}
+
 fn main() {
-    println!("mezzdecrs-diff-test (vdec-mezzanine)");
-    run_corpus_case("mandelbrot", &["-f", "lavfi", "-i", "mandelbrot=size=256x128:rate=1"], 256, 128);
-    run_corpus_case("testsrc2", &["-f", "lavfi", "-i", "testsrc2=size=256x128:rate=1"], 256, 128);
+    println!("mezzdecrs-diff-test Phase 2 & 3 (vdec-mezzanine)");
+    run_corpus_case("mandelbrot", &["-f", "lavfi", "-i", "mandelbrot=size=256x128:rate=1"], 256, 128, 40);
+    run_corpus_case("mandelbrot-720p", &["-f", "lavfi", "-i", "mandelbrot=size=1280x720:rate=1"], 1280, 720, 5);
+    run_corpus_case("testsrc2", &["-f", "lavfi", "-i", "testsrc2=size=256x128:rate=1"], 256, 128, 40);
+    run_corpus_case("testsrc2-720p", &["-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=1"], 1280, 720, 5);
+    run_corpus_case("testsrc2-1080p", &["-f", "lavfi", "-i", "testsrc2=size=1920x1080:rate=1"], 1920, 1080, 3);
+    run_corpus_case("rgbtestsrc", &["-f", "lavfi", "-i", "rgbtestsrc=size=256x128:rate=1"], 256, 128, 40);
+    run_corpus_case("rgbtestsrc-720p", &["-f", "lavfi", "-i", "rgbtestsrc=size=1280x720:rate=1"], 1280, 720, 5);
+    run_high_entropy_noise(256, 128);
     let showreel = "/root/video/rustren-showreel.mp4";
     if Path::new(showreel).exists() {
-        run_corpus_case("rustren-showreel.mp4", &["-i", showreel], 256, 128);
+        run_corpus_case("rustren-showreel.mp4", &["-i", showreel], 256, 128, 40);
+        run_corpus_case("rustren-showreel-720p", &["-i", showreel], 1280, 720, 5);
     } else {
         println!("\n(skipping {showreel}: file not found)");
     }

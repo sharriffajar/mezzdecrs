@@ -282,6 +282,7 @@ pub fn parse_config_record(record: &[u8]) -> Result<Ffv1ConfigRecord, Error> {
 }
 
 /// Decodes a single rectangular slice plane with median predictor inverse.
+/// Uses slice-indexed row windows to eliminate inner-loop bounds checks.
 #[allow(clippy::too_many_arguments)]
 fn decode_slice_plane(
     plane: &mut [u16],
@@ -302,41 +303,66 @@ fn decode_slice_plane(
     // First row: predict from left.
     let mut prev_cur = 0i32;
     let row0_off = y0 * stride + x0;
-    for lx in 0..sw {
-        let diff = match coder {
-            Ffv1Coder::RangeDefault => rd.get_symbol(&mut state, true),
-            Ffv1Coder::GolombRice => get_golomb_rice(br, 2).unwrap_or(0),
-        };
-        let cur = (prev_cur + diff).rem_euclid(256);
-        plane[row0_off + lx] = cur as u16;
-        prev_cur = cur;
+    let row0 = &mut plane[row0_off..row0_off + sw];
+    match coder {
+        Ffv1Coder::RangeDefault => {
+            for px in row0.iter_mut() {
+                let diff = rd.get_symbol(&mut state, true);
+                let cur = (prev_cur + diff).rem_euclid(256);
+                *px = cur as u16;
+                prev_cur = cur;
+            }
+        }
+        Ffv1Coder::GolombRice => {
+            for px in row0.iter_mut() {
+                let diff = get_golomb_rice(br, 2).unwrap_or(0);
+                let cur = (prev_cur + diff).rem_euclid(256);
+                *px = cur as u16;
+                prev_cur = cur;
+            }
+        }
     }
 
-    // Interior rows: median predictor inverse.
+    // Interior rows: median predictor inverse using split_at_mut for bounds-free row access.
     for ly in 1..sh {
         let y = y0 + ly;
         let prev_off = (y - 1) * stride + x0;
         let cur_off = y * stride + x0;
+        let (head, tail) = plane.split_at_mut(cur_off);
+        let prev_row = &head[prev_off..prev_off + sw];
+        let cur_row = &mut tail[..sw];
 
-        let mut tl = i32::from(plane[prev_off]);
+        let mut tl = i32::from(prev_row[0]);
         let diff0 = match coder {
             Ffv1Coder::RangeDefault => rd.get_symbol(&mut state, true),
             Ffv1Coder::GolombRice => get_golomb_rice(br, 2).unwrap_or(0),
         };
         let mut left = (tl + diff0).rem_euclid(256);
-        plane[cur_off] = left as u16;
+        cur_row[0] = left as u16;
 
-        for lx in 1..sw {
-            let top = i32::from(plane[prev_off + lx]);
-            let pred = ffv1_median_pred(left, top, tl);
-            let diff = match coder {
-                Ffv1Coder::RangeDefault => rd.get_symbol(&mut state, true),
-                Ffv1Coder::GolombRice => get_golomb_rice(br, 2).unwrap_or(0),
-            };
-            let cur = (pred + diff).rem_euclid(256);
-            plane[cur_off + lx] = cur as u16;
-            left = cur;
-            tl = top;
+        match coder {
+            Ffv1Coder::RangeDefault => {
+                for (dst, &top_u16) in cur_row[1..].iter_mut().zip(&prev_row[1..]) {
+                    let top = i32::from(top_u16);
+                    let pred = ffv1_median_pred(left, top, tl);
+                    let diff = rd.get_symbol(&mut state, true);
+                    let cur = (pred + diff).rem_euclid(256);
+                    *dst = cur as u16;
+                    left = cur;
+                    tl = top;
+                }
+            }
+            Ffv1Coder::GolombRice => {
+                for (dst, &top_u16) in cur_row[1..].iter_mut().zip(&prev_row[1..]) {
+                    let top = i32::from(top_u16);
+                    let pred = ffv1_median_pred(left, top, tl);
+                    let diff = get_golomb_rice(br, 2).unwrap_or(0);
+                    let cur = (pred + diff).rem_euclid(256);
+                    *dst = cur as u16;
+                    left = cur;
+                    tl = top;
+                }
+            }
         }
     }
 }

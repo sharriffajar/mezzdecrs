@@ -139,55 +139,98 @@ const IDCT_MATRIX: [[f64; 8]; 8] = {
     m
 };
 
+/// Fast separable 2D Type-II 8x8 IDCT using static orthonormal basis matrix with
+/// even/odd symmetry decomposition (halves multiplies per 1D pass, zero allocations).
+#[inline]
+fn idct_1d_8(c: [f64; 8]) -> [f64; 8] {
+    // Even frequency terms (symmetric: out[x] == out[7 - x]).
+    let e0 = c[0] * IDCT_MATRIX[0][0]
+        + c[2] * IDCT_MATRIX[0][2]
+        + c[4] * IDCT_MATRIX[0][4]
+        + c[6] * IDCT_MATRIX[0][6];
+    let e1 = c[0] * IDCT_MATRIX[1][0]
+        + c[2] * IDCT_MATRIX[1][2]
+        + c[4] * IDCT_MATRIX[1][4]
+        + c[6] * IDCT_MATRIX[1][6];
+    let e2 = c[0] * IDCT_MATRIX[2][0]
+        + c[2] * IDCT_MATRIX[2][2]
+        + c[4] * IDCT_MATRIX[2][4]
+        + c[6] * IDCT_MATRIX[2][6];
+    let e3 = c[0] * IDCT_MATRIX[3][0]
+        + c[2] * IDCT_MATRIX[3][2]
+        + c[4] * IDCT_MATRIX[3][4]
+        + c[6] * IDCT_MATRIX[3][6];
+
+    // Odd frequency terms (antisymmetric: out[x] == -out[7 - x]).
+    let o0 = c[1] * IDCT_MATRIX[0][1]
+        + c[3] * IDCT_MATRIX[0][3]
+        + c[5] * IDCT_MATRIX[0][5]
+        + c[7] * IDCT_MATRIX[0][7];
+    let o1 = c[1] * IDCT_MATRIX[1][1]
+        + c[3] * IDCT_MATRIX[1][3]
+        + c[5] * IDCT_MATRIX[1][5]
+        + c[7] * IDCT_MATRIX[1][7];
+    let o2 = c[1] * IDCT_MATRIX[2][1]
+        + c[3] * IDCT_MATRIX[2][3]
+        + c[5] * IDCT_MATRIX[2][5]
+        + c[7] * IDCT_MATRIX[2][7];
+    let o3 = c[1] * IDCT_MATRIX[3][1]
+        + c[3] * IDCT_MATRIX[3][3]
+        + c[5] * IDCT_MATRIX[3][5]
+        + c[7] * IDCT_MATRIX[3][7];
+
+    [
+        e0 + o0,
+        e1 + o1,
+        e2 + o2,
+        e3 + o3,
+        e3 - o3,
+        e2 - o2,
+        e1 - o1,
+        e0 - o0,
+    ]
+}
+
 /// Separable 2D Type-II 8x8 IDCT using the static orthonormal basis matrix.
 pub fn idct_8x8(coeff: &[i32; 64]) -> [i16; 64] {
     let mut tmp = [0.0f64; 64];
     let mut out = [0i16; 64];
 
-    // 1D IDCT along rows: tmp[v][x] = sum_u coeff[v][u] * C[u][x]
-    for v in 0..8 {
-        let row = &coeff[v * 8..v * 8 + 8];
-        let c0 = f64::from(row[0]);
-        let c1 = f64::from(row[1]);
-        let c2 = f64::from(row[2]);
-        let c3 = f64::from(row[3]);
-        let c4 = f64::from(row[4]);
-        let c5 = f64::from(row[5]);
-        let c6 = f64::from(row[6]);
-        let c7 = f64::from(row[7]);
-        for (x, m) in IDCT_MATRIX.iter().enumerate() {
-            tmp[v * 8 + x] = c0 * m[0]
-                + c1 * m[1]
-                + c2 * m[2]
-                + c3 * m[3]
-                + c4 * m[4]
-                + c5 * m[5]
-                + c6 * m[6]
-                + c7 * m[7];
-        }
+    // 1D IDCT along rows using even/odd butterfly symmetry.
+    for (src, dst) in coeff.chunks_exact(8).zip(tmp.chunks_exact_mut(8)) {
+        let r = idct_1d_8([
+            f64::from(src[0]),
+            f64::from(src[1]),
+            f64::from(src[2]),
+            f64::from(src[3]),
+            f64::from(src[4]),
+            f64::from(src[5]),
+            f64::from(src[6]),
+            f64::from(src[7]),
+        ]);
+        dst.copy_from_slice(&r);
     }
 
-    // 1D IDCT along columns: out[y][x] = sum_v tmp[v][x] * C[v][y]
+    // 1D IDCT along columns using even/odd butterfly symmetry.
     for x in 0..8 {
-        let t0 = tmp[x];
-        let t1 = tmp[8 + x];
-        let t2 = tmp[16 + x];
-        let t3 = tmp[24 + x];
-        let t4 = tmp[32 + x];
-        let t5 = tmp[40 + x];
-        let t6 = tmp[48 + x];
-        let t7 = tmp[56 + x];
-        for (y, m) in IDCT_MATRIX.iter().enumerate() {
-            let val = t0 * m[0]
-                + t1 * m[1]
-                + t2 * m[2]
-                + t3 * m[3]
-                + t4 * m[4]
-                + t5 * m[5]
-                + t6 * m[6]
-                + t7 * m[7];
-            out[y * 8 + x] = val.round().clamp(-32768.0, 32767.0) as i16;
-        }
+        let col = idct_1d_8([
+            tmp[x],
+            tmp[8 + x],
+            tmp[16 + x],
+            tmp[24 + x],
+            tmp[32 + x],
+            tmp[40 + x],
+            tmp[48 + x],
+            tmp[56 + x],
+        ]);
+        out[x] = col[0].round().clamp(-32768.0, 32767.0) as i16;
+        out[8 + x] = col[1].round().clamp(-32768.0, 32767.0) as i16;
+        out[16 + x] = col[2].round().clamp(-32768.0, 32767.0) as i16;
+        out[24 + x] = col[3].round().clamp(-32768.0, 32767.0) as i16;
+        out[32 + x] = col[4].round().clamp(-32768.0, 32767.0) as i16;
+        out[40 + x] = col[5].round().clamp(-32768.0, 32767.0) as i16;
+        out[48 + x] = col[6].round().clamp(-32768.0, 32767.0) as i16;
+        out[56 + x] = col[7].round().clamp(-32768.0, 32767.0) as i16;
     }
 
     out
@@ -249,7 +292,7 @@ pub fn parse_prores_header(data: &[u8]) -> Result<ProResHeader, Error> {
     let creator = [data[12], data[13], data[14], data[15]];
     let width = u16::from_be_bytes([data[16], data[17]]);
     let height = u16::from_be_bytes([data[18], data[19]]);
-    if width == 0 || height == 0 || width % 2 != 0 {
+    if width == 0 || height == 0 || width % 2 != 0 || width > 16_384 || height > 16_384 {
         return Err(Error::InvalidDimensions);
     }
 
